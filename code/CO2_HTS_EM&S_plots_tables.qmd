@@ -1,0 +1,348 @@
+---
+title: "CO2_HTS"
+author: "Daniela, Marcos, Robson"
+format: html
+editor: visual
+---
+
+## Libraries and data
+
+(First code chunks identical to CO2_HTS_EM&S.qmd)
+
+```{r}
+library(tsibble)
+library(ggplot2)
+library(GGally)
+library(ipeadatar)
+library(corrplot)
+library(knitr)
+library(dplyr)
+library(tidyr)
+library(fable)
+library(feasts)
+library(lubridate)
+library(stringr)
+library(countrycode)
+library(ggrepel)
+library(fable.prophet)
+theme_set(theme_bw())
+```
+
+```{r}
+co2 <- read.csv("co2-fossil-plus-land-use2.csv", header = T)
+
+head(co2)
+```
+
+```{r}
+co2 <- co2 |>
+  rename(
+    CO2total = Total..fossil.fuels.and.land.use.change.,
+    CO2landuse = Land.use.change,
+    CO2fossilfuels = Fossil.fuels
+  )
+```
+
+```{r}
+co2 <- co2 |>
+  # remove entradas com (GCP)
+  filter(!str_detect(Entity, "\\(GCP\\)")) |>
+  # remove agregações globais e regionais
+  filter(!Entity %in% c("World",
+                        "Africa", "Asia", "Europe", "North America",
+                        "South America", "Oceania",
+                        "European Union (27)", "European Union (28)",
+                        "High-income countries", "Low-income countries",
+                        "Lower-middle-income countries",
+                        "Upper-middle-income countries",
+                        "International aviation", "International shipping",
+                        "Non-OECD", "OECD")) |>
+  # remove agregações regionais tipo "Asia (excl. China and India)"
+  filter(!str_detect(Entity, "excl")) |>
+  arrange(Entity)
+```
+
+```{r}
+co2 <- co2 |>
+  mutate(Continent = countrycode(Entity, origin = "country.name", destination = "continent"))
+```
+
+```{r}
+co2 <- co2 |>
+  mutate(Continent = countrycode(Entity, origin = "country.name", destination = "continent"),
+         Continent = case_when(
+           Entity == "Kosovo" ~ "Europe",
+           Entity == "Micronesia (country)" ~ "Oceania",
+           TRUE ~ Continent
+         ))
+```
+
+```{r}
+valid_countries <- co2 |>
+  filter(Year == 2025) |>
+  drop_na(CO2total, CO2landuse, CO2fossilfuels) |>
+  pull(Entity) |>
+  unique()
+
+co2 <- co2 |>
+  filter(Entity %in% valid_countries)
+```
+
+```{r}
+base_2025 <- co2 |>
+  filter(Year == 2025)
+
+shares_2025 <- base_2025 |>
+  # group_by(Continent) |>
+  mutate(share = CO2total / sum(CO2total, na.rm = TRUE)) |>
+  ungroup()
+
+outros_paises <- shares_2025 |>
+  filter(share <= 0.005) |>
+  pull(Entity)
+
+co2_grouped <- co2 |>
+  mutate(Entity = ifelse(Entity %in% outros_paises,
+                         "Others (<0.5%)", Entity)) |>
+  group_by(Continent, Entity, Year) |>
+  summarise(
+    CO2total = sum(CO2total, na.rm = TRUE),
+    CO2landuse = sum(CO2landuse, na.rm = TRUE),
+    CO2fossilfuels = sum(CO2fossilfuels, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+co2_grouped |>
+  filter(Entity == "Others (<0.5%)", Year == 2025)
+```
+
+```{r}
+co2_ts <- co2_grouped |>
+  pivot_longer(cols = CO2total:CO2fossilfuels,
+               names_to = "Type",
+               values_to = "Value") |>
+  mutate(Year = year(as.Date(paste0(Year, "-01-01")))) |>
+  relocate(Year) |>
+  as_tsibble(index = Year, key = c(Continent, Entity, Type)) |>
+  rename(Country = Entity)
+```
+
+```{r}
+co2_hts <- co2_ts |> 
+  filter(Type != "CO2total") |> 
+  filter_index("1900"~.) |>
+  aggregate_key((Continent/Country) * Type, Value = sum(Value))
+```
+
+Latex tables about countries.
+
+```{r}
+library(kableExtra)   # pack_rows(), column_spec(), kable_styling()
+
+# Escape LaTeX special characters in country names
+esc_tex <- function(x) str_replace_all(x, "([&%$#_{}])", "\\\\\\1")
+
+fmt <- list(decimal.mark = ".", big.mark = ",")
+
+info_2025 <- shares_2025 |>
+  filter(Continent != "Antarctica") |>
+  mutate(Others = Entity %in% outros_paises)
+
+
+## Table 1 countries modelled individually, by continent
+##          (+ an "Others" row for each continent)
+
+considered <- info_2025 |>
+  filter(!Others) |>
+  transmute(Continent, ord = 1,
+            Country = esc_tex(Entity),
+            ISO3    = Code,               # ISO 3166-1 alpha-3 (column "Code" of the CSV)
+            CO2     = CO2total / 1e6,    # tonnes -> Mt
+            Share   = 100 * share)
+
+# Lookup table country -> ISO3, to reuse in the plots (e.g. as labels)
+iso_lookup <- info_2025 |>
+  filter(!Others) |>
+  select(Country = Entity, ISO3 = Code)
+
+others_summary <- info_2025 |>
+  filter(Others) |>
+  group_by(Continent) |>
+  summarise(ord     = 2,
+            Country = paste0("\\textit{Others ($\\leq$0.5\\%; ", n(), " countries)}"),
+            ISO3    = "--",
+            CO2     = sum(CO2total) / 1e6,
+            Share   = 100 * sum(share),
+            .groups = "drop")
+
+tab1 <- bind_rows(considered, others_summary) |>
+  arrange(Continent, ord, desc(Share))
+
+groups1 <- table(factor(tab1$Continent, levels = unique(tab1$Continent)))
+
+tab1_tex <- tab1 |>
+  select(Country, ISO3, CO2, Share) |>
+  kable(format = "latex", booktabs = TRUE, escape = FALSE, digits = 2,
+        format.args = fmt, align = "lcrr",
+        col.names = c("Country", "ISO3", "CO$_2$ (Mt)", "Share (\\%)"),
+        caption = "Countries modelled individually in the hierarchical structure, by continent: total CO$_2$ emissions in 2025 and share of the total.",
+        label = "countries_considered") |>
+  # single column: smaller font + scale_down guarantees it fits \linewidth
+  kable_styling(latex_options = "scale_down", font_size = 8) |>
+  pack_rows(index = groups1)
+
+## Table countries grouped into "Others (<0.5%)", by continent
+tab2 <- info_2025 |>
+  filter(Others) |>
+  arrange(Continent, Entity) |>
+  group_by(Continent) |>
+  summarise(n         = n(),
+            Countries = paste(esc_tex(Entity), collapse = ", "),
+            Share     = 100 * sum(share),
+            .groups = "drop")
+
+tab2_tex <- tab2 |>
+  kable(format = "latex", booktabs = TRUE, escape = FALSE, digits = 2,
+        format.args = fmt,
+        col.names = c("Continent", "N", "Countries", "Share (\\%)"),
+        caption = "Countries grouped into the \\textit{Others} category (share $\\leq$ 0.5\\% of total CO$_2$ emissions in 2025).",
+        label = "countries_others") |>
+  kable_styling(font_size = 8) |>
+  # absolute width: kableExtra strips the backslash of "\textwidth",
+  # which caused "Illegal unit of measure (pt inserted)"
+  column_spec(3, width = "12cm")
+
+# Table 2 is wide: make it span both columns (table* environment, top of page)
+tab2_tex <- as.character(tab2_tex) |>
+  sub(pattern = "\\begin{table}", replacement = "\\begin{table*}[!t]", fixed = TRUE) |>
+  sub(pattern = "\\end{table}",   replacement = "\\end{table*}",       fixed = TRUE)
+
+
+## Save the .tex files (to use with \input{} in the document)
+writeLines(as.character(tab1_tex), "tab_countries_considered.tex")
+writeLines(as.character(tab2_tex), "tab_countries_others.tex")
+
+# Check
+cat("Considered:", nrow(considered), "| Grouped:", sum(tab2$n), "\n")
+```
+
+Time series plots.
+
+```{r}
+
+# Country -> ISO3 code (column "Code" of the OWID CSV)
+iso <- co2 |>
+  distinct(Country = Entity, ISO3 = Code)
+
+type_labels <- c(CO2fossilfuels = "Fossil fuels and industry",
+                 CO2landuse     = "Land-use change")
+
+plot_df <- co2_ts |>
+  as_tibble() |>
+  filter(Type != "CO2total",
+         Continent != "Antarctica",
+         Year >= 1900) |>
+  left_join(iso, by = "Country") |>
+  mutate(ISO3  = ifelse(Country == "Others (<0.5%)", "Others", ISO3),
+         Value = Value / 1e9,                       # tonnes -> Gt
+         Type  = factor(type_labels[Type], levels = type_labels))
+
+# Colour per country, alphabetical order of ISO3 within each continent;
+# the palette is spread over each continent's own number of countries.
+# "Others" is always grey and listed last
+col_index <- plot_df |>
+  distinct(Continent, ISO3) |>
+  arrange(Continent, ISO3 == "Others", ISO3) |>
+  group_by(Continent) |>
+  mutate(n_c = sum(ISO3 != "Others"),
+         col = ifelse(ISO3 == "Others", "grey45",
+                      scales::hue_pal()(max(n_c, 1))[pmin(row_number(), max(n_c, 1))])) |>
+  ungroup() |>
+  select(Continent, ISO3, col)
+
+plot_df <- plot_df |>
+  left_join(col_index, by = c("Continent", "ISO3"))
+
+# Labels (ISO3) stacked in columns at the top-left of the first row of panels
+y_max   <- max(plot_df$Value, na.rm = TRUE)
+per_col <- 5                                        # labels per column
+
+labs_df <- col_index |>
+  group_by(Continent) |>
+  mutate(i = row_number() - 1,
+         x = 1905 + (i %/% per_col) * 24,
+         y = y_max * (0.97 - (i %% per_col) * 0.085)) |>
+  ungroup() |>
+  mutate(Type = factor(type_labels[2], levels = type_labels))
+
+ggplot(plot_df, aes(x = Year, y = Value, colour = col, group = ISO3)) +
+  geom_line(linewidth = 0.6) +
+  geom_text(data = labs_df,
+            aes(x = x, y = y, label = ISO3, colour = col),
+            inherit.aes = FALSE, hjust = 0, size = 2.8) +
+  facet_grid(Type ~ Continent) +                    # fixed (equal) y axis
+  scale_colour_identity() +
+  scale_x_continuous(breaks = seq(1900, 2025, 25)) +
+  labs(x = "Year", y = expression(CO[2]~emissions~(Gt))) +
+  theme(legend.position = "none",
+        strip.text = element_text(size = 9),
+        axis.text.x = element_text(angle = 45, hjust = 1))
+
+# ggsave(p1, width = 3,  height = 5)
+```
+
+```{r}
+type_labels <- c(CO2fossilfuels = "Fossil fuels",
+                 CO2landuse     = "Land-use")
+
+base_df <- co2_ts |>
+  as_tibble() |>
+  filter(Type != "CO2total",            # total = fossil + land-use (avoid double counting)
+         Continent != "Antarctica",
+         Year >= 1900)
+
+by_type <- base_df |>
+  group_by(Year, Series = type_labels[Type]) |>
+  summarise(Value = sum(Value) / 1e9, .groups = "drop") |>   # tonnes -> Gt
+  mutate(Panel = "By emission type")
+
+by_cont <- base_df |>
+  group_by(Year, Series = Continent) |>
+  summarise(Value = sum(Value) / 1e9, .groups = "drop") |>
+  mutate(Panel = "By continent")
+
+plot_df <- bind_rows(by_type, by_cont) |>
+  mutate(Panel = factor(Panel, levels = c("By emission type", "By continent")))
+
+# One colour set per panel, alphabetical order
+cols <- plot_df |>
+  distinct(Panel, Series) |>
+  arrange(Panel, Series) |>
+  group_by(Panel) |>
+  mutate(col = scales::hue_pal()(n())[row_number()]) |>
+  ungroup() |>
+  select(Panel, Series, col)
+
+plot_df <- plot_df |> left_join(cols, by = c("Panel", "Series"))
+
+# Labels at the end of each line
+end_labels <- plot_df |> filter(Year == max(Year))
+
+ggplot(plot_df, aes(x = Year, y = Value, colour = col, group = Series)) +
+  geom_line(linewidth = 0.7) +
+  ggrepel::geom_text_repel(
+    data = end_labels,
+    aes(label = Series),
+    hjust = 0, nudge_x = 3, direction = "y",
+    xlim = c(2027, NA),                         # keep labels to the right of the lines
+    segment.color = NA, size = 3, min.segment.length = Inf) +
+  facet_wrap(~ Panel, nrow = 1) +                 # fixed (equal) y axis
+  scale_colour_identity() +
+  scale_x_continuous(breaks = seq(1900, 2025, 25),
+                     expand = expansion(mult = c(0.02, 0.38))) +  # room for labels
+  labs(x = "Year", y = expression(CO[2]~emissions~(Gt))) +
+  theme(legend.position = "none",
+        strip.text = element_text(size = 10))
+
+# ggsave("plot2.pdf", width = 10, height = 4)
+```
