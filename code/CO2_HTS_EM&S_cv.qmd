@@ -164,7 +164,7 @@ co2_ts <- co2_grouped |>
   rename(Country = Entity)
 ```
 
-Excluding total emissions to do the aggregation through the disaggregated data. Filtering from 1900 to 2025.
+Excluding total emissions to do the aggregation through the disaggregated data. Filtering from 1900 to 2025. Creating hts data.
 
 ```{r}
 co2_hts <- co2_ts |> 
@@ -172,6 +172,8 @@ co2_hts <- co2_ts |>
   filter_index("1900"~.) |>
   aggregate_key((Continent/Country) * Type, Value = sum(Value))
 ```
+
+## Rolling origin cross-validation.
 
 ```{r}
 path <- "Resultados_RFO_EM&S_3"
