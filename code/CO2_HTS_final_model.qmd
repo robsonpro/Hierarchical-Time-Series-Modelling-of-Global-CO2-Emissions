@@ -1,0 +1,717 @@
+---
+title: "CO2_HTS"
+author: "Daniela, Marcos, Robson"
+format: html
+editor: visual
+---
+
+## Libraries and data
+
+(First code chunks identical to CO2_HTS_EM&S.qmd)
+
+```{r}
+library(tsibble)
+library(ggplot2)
+library(GGally)
+library(ipeadatar)
+library(corrplot)
+library(knitr)
+library(dplyr)
+library(tidyr)
+library(fable)
+library(feasts)
+library(lubridate)
+library(stringr)
+library(countrycode)
+library(ggrepel)
+library(fable.prophet)
+theme_set(theme_bw())
+```
+
+```{r}
+co2 <- read.csv("co2-fossil-plus-land-use2.csv", header = T)
+
+head(co2)
+```
+
+```{r}
+co2 <- co2 |>
+  rename(
+    CO2total = Total..fossil.fuels.and.land.use.change.,
+    CO2landuse = Land.use.change,
+    CO2fossilfuels = Fossil.fuels
+  )
+```
+
+```{r}
+co2 <- co2 |>
+  # remove entradas com (GCP)
+  filter(!str_detect(Entity, "\\(GCP\\)")) |>
+  # remove agregações globais e regionais
+  filter(!Entity %in% c("World",
+                        "Africa", "Asia", "Europe", "North America",
+                        "South America", "Oceania",
+                        "European Union (27)", "European Union (28)",
+                        "High-income countries", "Low-income countries",
+                        "Lower-middle-income countries",
+                        "Upper-middle-income countries",
+                        "International aviation", "International shipping",
+                        "Non-OECD", "OECD")) |>
+  # remove agregações regionais tipo "Asia (excl. China and India)"
+  filter(!str_detect(Entity, "excl")) |>
+  arrange(Entity)
+```
+
+```{r}
+co2 <- co2 |>
+  mutate(Continent = countrycode(Entity, origin = "country.name", destination = "continent"))
+```
+
+```{r}
+co2 <- co2 |>
+  mutate(Continent = countrycode(Entity, origin = "country.name", destination = "continent"),
+         Continent = case_when(
+           Entity == "Kosovo" ~ "Europe",
+           Entity == "Micronesia (country)" ~ "Oceania",
+           TRUE ~ Continent
+         ))
+```
+
+```{r}
+valid_countries <- co2 |>
+  filter(Year == 2025) |>
+  drop_na(CO2total, CO2landuse, CO2fossilfuels) |>
+  pull(Entity) |>
+  unique()
+
+co2 <- co2 |>
+  filter(Entity %in% valid_countries)
+```
+
+```{r}
+# Note: in the OWID/Global Carbon Budget release used here, the land-use change
+# estimates for Colombia show a spike in 2018 (about 1.06 Gt CO2). The data were
+# kept as published by the source.
+base_2025 <- co2 |>
+  filter(Year == 2025)
+
+shares_2025 <- base_2025 |>
+  # group_by(Continent) |>
+  mutate(share = CO2total / sum(CO2total, na.rm = TRUE)) |>
+  ungroup()
+
+outros_paises <- shares_2025 |>
+  filter(share <= 0.005) |>
+  pull(Entity)
+
+co2_grouped <- co2 |>
+  mutate(Entity = ifelse(Entity %in% outros_paises,
+                         "Others (<0.5%)", Entity)) |>
+  group_by(Continent, Entity, Year) |>
+  summarise(
+    CO2total = sum(CO2total, na.rm = TRUE),
+    CO2landuse = sum(CO2landuse, na.rm = TRUE),
+    CO2fossilfuels = sum(CO2fossilfuels, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+co2_ts <- co2_grouped |>
+  pivot_longer(cols = CO2total:CO2fossilfuels,
+               names_to = "Type",
+               values_to = "Value") |>
+  mutate(Year = year(as.Date(paste0(Year, "-01-01")))) |>
+  relocate(Year) |>
+  as_tsibble(index = Year, key = c(Continent, Entity, Type)) |>
+  rename(Country = Entity)
+```
+
+```{r}
+co2_hts <- co2_ts |> 
+  filter(Type != "CO2total") |> 
+  filter_index("1900"~.) |>
+  aggregate_key((Continent/Country) * Type, Value = sum(Value))
+```
+
+```{r}
+path <- "Resultados_RFO_EM&S_3"
+if(!dir.exists(path)) dir.create(path)
+```
+
+## Final model estimation in the complete dataset.
+
+```{r}
+library(future)
+plan(multisession, workers = parallel::detectCores() - 1)  # model() paraleliza sozinho via future
+
+co2_hts <- co2_hts |>
+  fill_gaps() 
+
+# Final model chosen in the cross-validation: ARIMA + WLS with variance scaling
+modelo_final <- "wlsv_a"
+
+fit_final <- co2_hts |>
+  model(arima = ARIMA(Value)) |>
+  reconcile(wlsv_a = min_trace(arima, method = "wls_var"))
+
+plan(sequential)   # forecast em paralelo estoura a memória
+
+fc_final <- fit_final |>
+  forecast(h = 5)    # 2026-2030
+
+# Guarda as previsões
+saveRDS(fc_final, file.path(path, "fc_final.rds"))
+```
+
+## Final forecasts and plots.
+
+```{r}
+start_year <- 2010
+show_pi    <- FALSE   # TRUE = add 95% prediction intervals (light ribbons)
+
+type_labels <- c(CO2fossilfuels = "Fossil fuels",
+                 CO2landuse     = "Land-use")
+
+# Country -> ISO3 code (column "Code" of the OWID CSV)
+iso <- co2 |>
+  distinct(Country = Entity, ISO3 = Code)
+
+# Keep only the bottom level (country x type) and convert keys to character
+bottom_level <- function(df) {
+  df |>
+    as_tibble() |>
+    mutate(across(c(Continent, Country, Type), as.character)) |>
+    filter(Continent != "<aggregated>",
+           Country   != "<aggregated>",
+           Type      != "<aggregated>",
+           Continent != "Antarctica")
+}
+
+add_labels <- function(df) {
+  df |>
+    left_join(iso, by = "Country") |>
+    mutate(ISO3  = ifelse(Country == "Others (<0.5%)", "Others", ISO3),
+           Type  = factor(type_labels[Type], levels = type_labels))
+}
+
+# ---- Observed series ----------------------------------------------------
+obs_df <- co2_hts |>
+  bottom_level() |>
+  filter(Year >= start_year) |>
+  transmute(Continent, Country, Type, Year, Value = Value / 1e9) |>   # Gt
+  add_labels()
+
+# ---- Reconciled forecasts: ARIMA + WLSv ----------------------------
+fc_sel <- fc_final |>
+  filter(.model == modelo_final)
+
+if (show_pi) {
+  fc_sel <- fc_sel |>
+    mutate(pi = hilo(Value, 95)) |>
+    unpack_hilo(pi)
+}
+
+fc_df <- fc_sel |>
+  bottom_level() |>
+  transmute(Continent, Country, Type, Year,
+            Value = .mean / 1e9,
+            lo = if (show_pi) pi_lower / 1e9 else NA_real_,
+            hi = if (show_pi) pi_upper / 1e9 else NA_real_) |>
+  add_labels()
+
+# Join the last observed point so the dashed line starts where the solid ends
+last_obs <- obs_df |>
+  group_by(Continent, ISO3, Type) |>
+  filter(Year == max(Year)) |>
+  ungroup() |>
+  mutate(lo = Value, hi = Value)
+
+fc_df <- bind_rows(last_obs, fc_df)
+
+# ---- Colours: per continent, alphabetical order of ISO3 ("Others" last) ----
+col_index <- obs_df |>
+  distinct(Continent, ISO3) |>
+  arrange(Continent, ISO3 == "Others", ISO3) |>
+  group_by(Continent) |>
+  mutate(n_c = sum(ISO3 != "Others"),
+         col = ifelse(ISO3 == "Others", "grey45",
+                      scales::hue_pal()(max(n_c, 1))[pmin(row_number(), max(n_c, 1))])) |>
+  ungroup() |>
+  select(Continent, ISO3, col)
+
+obs_df <- obs_df |> left_join(col_index, by = c("Continent", "ISO3"))
+fc_df  <- fc_df  |> left_join(col_index, by = c("Continent", "ISO3"))
+
+# ---- ISO3 labels stacked at the top-left of the first row ---------------
+last_year <- max(obs_df$Year)
+end_year  <- max(fc_df$Year)
+y_max     <- max(c(obs_df$Value, fc_df$Value, if (show_pi) fc_df$hi), na.rm = TRUE)
+per_col   <- 5                                         # labels per column
+x_step    <- (end_year - start_year) * 0.22            # horizontal spacing
+
+labs_df <- col_index |>
+  group_by(Continent) |>
+  mutate(i = row_number() - 1,
+         x = start_year + 1 + (i %/% per_col) * x_step,
+         y = y_max * (0.97 - (i %% per_col) * 0.085)) |>
+  ungroup() |>
+  mutate(Type = factor(type_labels[2], levels = type_labels))
+
+# ---- Plot ---------------------------------------------------------------
+p <- ggplot(mapping = aes(x = Year, y = Value, colour = col, group = ISO3))
+
+if (show_pi) {
+  p <- p + geom_ribbon(data = fc_df,
+                       aes(ymin = lo, ymax = hi, fill = col),
+                       colour = NA, alpha = 0.12)
+}
+
+p +
+  # geom_vline(xintercept = last_year + 0.5, linetype = "dotted", colour = "grey50") +
+  geom_line(data = obs_df, linewidth = 0.6) +
+  geom_line(data = fc_df,  linewidth = 0.6, linetype = "dotted") +
+  geom_text(data = labs_df,
+            aes(x = x, y = y, label = ISO3, colour = col),
+            inherit.aes = FALSE, hjust = 0, size = 2.8) +
+  facet_grid(Type ~ Continent) +                       # fixed (equal) y axis
+  scale_colour_identity() +
+  scale_fill_identity() +
+  scale_x_continuous(breaks = seq(start_year, end_year, 10)) +
+  labs(x = "Year", y = expression(CO[2]~emissions~(Gt))) +
+  theme(legend.position = "none",
+        strip.text  = element_text(size = 9),
+        axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+start_year <- 2010
+show_pi    <- TRUE    # 95% prediction intervals (light ribbons); FALSE to hide
+
+type_labels <- c(CO2fossilfuels = "Fossil fuels",
+                 CO2landuse     = "Land-use")
+panels <- c("By emission type", "By continent")
+
+# Select the two aggregated levels and give them a common "Series" name
+agg_levels <- function(df) {
+  df |>
+    as_tibble() |>
+    mutate(across(c(Continent, Country, Type), as.character)) |>
+    filter(Country == "<aggregated>") |>
+    mutate(Panel = case_when(
+             Continent == "<aggregated>" & Type != "<aggregated>" ~ panels[1],
+             Continent != "<aggregated>" & Type == "<aggregated>" ~ panels[2]),
+           Series = ifelse(Panel == panels[1], type_labels[Type], Continent)) |>
+    filter(!is.na(Panel), Continent != "Antarctica") |>
+    mutate(Panel = factor(Panel, levels = panels))
+}
+
+# ---- Observed series ----------------------------------------------------
+obs_df <- co2_hts |>
+  agg_levels() |>
+  filter(Year >= start_year) |>
+  transmute(Panel, Series, Year, Value = Value / 1e9)          # Gt
+
+# ---- Reconciled forecasts: ARIMA + WLSv ----------------------------
+fc_sel <- fc_final |>
+  filter(.model == modelo_final)
+
+if (show_pi) {
+  fc_sel <- fc_sel |>
+    mutate(pi = hilo(Value, 95)) |>
+    unpack_hilo(pi)
+}
+
+fc_df <- fc_sel |>
+  agg_levels() |>
+  transmute(Panel, Series, Year,
+            Value = .mean / 1e9,
+            lo = if (show_pi) pi_lower / 1e9 else NA_real_,
+            hi = if (show_pi) pi_upper / 1e9 else NA_real_)
+
+# Start the forecast line at the last observed point (no gap)
+last_obs <- obs_df |>
+  group_by(Panel, Series) |>
+  filter(Year == max(Year)) |>
+  ungroup() |>
+  mutate(lo = Value, hi = Value)
+
+fc_df <- bind_rows(last_obs, fc_df)
+
+# ---- Colours: one palette per panel, alphabetical order -----------------
+cols <- obs_df |>
+  distinct(Panel, Series) |>
+  arrange(Panel, Series) |>
+  group_by(Panel) |>
+  mutate(col = scales::hue_pal()(n())[row_number()]) |>
+  ungroup() |>
+  select(Panel, Series, col)
+
+obs_df <- obs_df |> left_join(cols, by = c("Panel", "Series"))
+fc_df  <- fc_df  |> left_join(cols, by = c("Panel", "Series"))
+
+last_year <- max(obs_df$Year)
+end_year  <- max(fc_df$Year)
+
+# Labels at the end of each forecast line
+end_labels <- fc_df |>
+  group_by(Panel, Series) |>
+  filter(Year == max(Year)) |>
+  ungroup()
+
+# ---- Plot ---------------------------------------------------------------
+p <- ggplot(mapping = aes(x = Year, y = Value, colour = col, group = Series))
+
+if (show_pi) {
+  p <- p + geom_ribbon(data = fc_df,
+                       aes(ymin = lo, ymax = hi, fill = col),
+                       colour = NA, alpha = 0.15)
+}
+
+p +
+  # geom_vline(xintercept = last_year + 0.5, linetype = "dashed", colour = "grey60") +
+  geom_line(data = obs_df, linewidth = 0.7) +
+  geom_line(data = fc_df,  linewidth = 0.8, linetype = "dotted") +
+  ggrepel::geom_text_repel(
+    data = end_labels,
+    aes(label = Series),
+    hjust = 0, nudge_x = 1, direction = "y",
+    xlim = c(end_year + 1, NA),                 # keep labels right of the lines
+    segment.color = NA, size = 3, min.segment.length = Inf) +
+  facet_wrap(~ Panel, nrow = 1) +               # fixed (equal) y axis
+  scale_colour_identity() +
+  scale_fill_identity() +
+  scale_x_continuous(breaks = seq(start_year, end_year, 10),
+                     expand = expansion(mult = c(0.02, 0.45))) +  # room for labels
+  labs(x = "Year", y = expression(CO[2]~emissions~(Gt))) +
+  theme(legend.position = "none",
+        strip.text = element_text(size = 10))
+```
+
+## Per capita forecasts.
+
+```{r}
+start_year <- 2010
+show_pi_countries <- FALSE   # 95% PI in figure 1 (cluttered with many countries)
+show_pi_agg       <- TRUE    # 95% PI in figure 2
+
+type_labels <- c(CO2fossilfuels = "Fossil fuels", CO2landuse = "Land-use")
+
+## ---- 1. Population, grouped exactly like the emissions --------------------
+pop_raw <- read.csv("population-with-un-projections.csv")
+
+# The file has one column with historical values and one with projections;
+# combine all numeric columns (except Year) into a single Population column
+pop <- pop_raw |>
+  mutate(Population = do.call(coalesce,
+                              pick(where(is.numeric) & !any_of("Year")))) |>
+  select(Entity, Year, Population)
+
+# Check: countries of the CO2 data without population (should be empty)
+setdiff(unique(co2$Entity), unique(pop$Entity))
+
+pop_grouped <- co2 |>
+  distinct(Entity, Continent) |>
+  inner_join(pop, by = "Entity", relationship = "one-to-many") |>
+  mutate(Country = ifelse(Entity %in% outros_paises, "Others (<0.5%)", Entity)) |>
+  group_by(Continent, Country, Year) |>
+  summarise(Pop = sum(Population, na.rm = TRUE), .groups = "drop") |>
+  filter(Continent != "Antarctica")
+
+pop_continent <- pop_grouped |>
+  group_by(Continent, Year) |>
+  summarise(Pop = sum(Pop), .groups = "drop")
+
+pop_world <- pop_grouped |>
+  group_by(Year) |>
+  summarise(Pop = sum(Pop), .groups = "drop")
+
+## ---- 2. Forecasts of the ARIMA + WLSv model -------------------------
+get_fc <- function(show_pi) {
+  fc <- fc_final |> filter(.model == modelo_final)
+  if (show_pi) fc <- fc |> mutate(pi = hilo(Value, 95)) |> unpack_hilo(pi)
+  fc |>
+    as_tibble() |>
+    mutate(across(c(Continent, Country, Type), as.character),
+           lo = if (show_pi) pi_lower else NA_real_,
+           hi = if (show_pi) pi_upper else NA_real_) |>
+    transmute(Continent, Country, Type, Year, Value = .mean, lo, hi)
+}
+
+obs_all <- co2_hts |>
+  as_tibble() |>
+  mutate(across(c(Continent, Country, Type), as.character)) |>
+  filter(Year >= start_year) |>
+  select(Continent, Country, Type, Year, Value)
+
+# Forecast line starts at the last observed point (no gap)
+join_last_obs <- function(obs, fc, keys) {
+  last_obs <- obs |>
+    group_by(across(all_of(keys))) |>
+    filter(Year == max(Year)) |>
+    ungroup() |>
+    mutate(lo = Value, hi = Value)
+  bind_rows(last_obs, fc)
+}
+
+
+## FIGURE countries, per capita
+iso <- co2 |> distinct(Country = Entity, ISO3 = Code)
+
+to_country_pc <- function(df) {
+  df |>
+    filter(Continent != "<aggregated>", Country != "<aggregated>",
+           Type != "<aggregated>", Continent != "Antarctica") |>
+    left_join(pop_grouped, by = c("Continent", "Country", "Year")) |>
+    mutate(across(any_of(c("Value", "lo", "hi")), ~ .x / Pop)) |>   # t / person
+    left_join(iso, by = "Country") |>
+    mutate(ISO3 = ifelse(Country == "Others (<0.5%)", "Others", ISO3),
+           Type = factor(type_labels[Type], levels = type_labels))
+}
+
+obs_c <- to_country_pc(obs_all)
+fc_c  <- join_last_obs(obs_c, to_country_pc(get_fc(show_pi_countries)),
+                       c("Continent", "ISO3", "Type"))
+
+# Colours per continent, alphabetical order of ISO3 ("Others" last, grey)
+col_c <- obs_c |>
+  distinct(Continent, ISO3) |>
+  arrange(Continent, ISO3 == "Others", ISO3) |>
+  group_by(Continent) |>
+  mutate(n_c = sum(ISO3 != "Others"),
+         col = ifelse(ISO3 == "Others", "grey45",
+                      scales::hue_pal()(max(n_c, 1))[pmin(row_number(), max(n_c, 1))])) |>
+  ungroup() |>
+  select(Continent, ISO3, col)
+
+obs_c <- obs_c |> left_join(col_c, by = c("Continent", "ISO3"))
+fc_c  <- fc_c  |> left_join(col_c, by = c("Continent", "ISO3"))
+
+last_year <- max(obs_c$Year)
+end_year  <- max(fc_c$Year)
+y_max     <- max(c(obs_c$Value, fc_c$Value, if (show_pi_countries) fc_c$hi), na.rm = TRUE)
+per_col   <- 5
+x_step    <- (end_year - start_year) * 0.27            # spacing between label columns
+
+# ISO3 labels in the Land-use row, top-LEFT corner
+labs_c <- col_c |>
+  group_by(Continent) |>
+  mutate(i      = row_number() - 1,
+         n_cols = ceiling(n() / per_col),
+         x = start_year + 0.5 + (i %/% per_col) * x_step,   # top-LEFT corner
+         y = y_max * (0.97 - (i %% per_col) * 0.085)) |>
+  ungroup() |>
+  mutate(Type = factor(type_labels[2], levels = type_labels))
+
+p1 <- ggplot(mapping = aes(x = Year, y = Value, colour = col, group = ISO3))
+if (show_pi_countries) {
+  p1 <- p1 + geom_ribbon(data = fc_c, aes(ymin = lo, ymax = hi, fill = col),
+                         colour = NA, alpha = 0.12)
+}
+p1 <- p1 +
+  # geom_vline(xintercept = last_year + 0.5, linetype = "dashed", colour = "grey60") +
+  geom_line(data = obs_c, linewidth = 0.6) +
+  geom_line(data = fc_c,  linewidth = 0.8, linetype = "dotted") +
+  geom_text(data = labs_c, aes(x = x, y = y, label = ISO3, colour = col),
+            inherit.aes = FALSE, hjust = 0, size = 2.8) +
+  facet_grid(Type ~ Continent) +                       # fixed (equal) y axis
+  scale_colour_identity() +
+  scale_fill_identity() +
+  scale_x_continuous(breaks = seq(start_year, end_year, 10)) +
+  labs(x = "Year", y = expression(CO[2]~emissions~per~capita~(t))) +
+  theme(legend.position = "none",
+        strip.text  = element_text(size = 9),
+        axis.text.x = element_text(angle = 45, hjust = 1))
+p1
+
+## FIGURE aggregated series, per capita
+panels <- c("By emission type", "By continent")
+
+to_agg_pc <- function(df) {
+  df |>
+    filter(Country == "<aggregated>") |>
+    mutate(Panel = case_when(
+             Continent == "<aggregated>" & Type != "<aggregated>" ~ panels[1],
+             Continent != "<aggregated>" & Type == "<aggregated>" ~ panels[2])) |>
+    filter(!is.na(Panel), Continent != "Antarctica") |>
+    left_join(pop_continent, by = c("Continent", "Year")) |>
+    left_join(pop_world |> rename(PopW = Pop), by = "Year") |>
+    mutate(Pop    = ifelse(Panel == panels[1], PopW, Pop),
+           across(any_of(c("Value", "lo", "hi")), ~ .x / Pop),       # t / person
+           Series = ifelse(Panel == panels[1], type_labels[Type], Continent),
+           Panel  = factor(Panel, levels = panels)) |>
+    select(Panel, Series, Year, any_of(c("Value", "lo", "hi")))
+}
+
+obs_a <- to_agg_pc(obs_all)
+fc_a  <- join_last_obs(obs_a, to_agg_pc(get_fc(show_pi_agg)), c("Panel", "Series"))
+
+# One palette per panel, alphabetical order
+col_a <- obs_a |>
+  distinct(Panel, Series) |>
+  arrange(Panel, Series) |>
+  group_by(Panel) |>
+  mutate(col = scales::hue_pal()(n())[row_number()]) |>
+  ungroup() |>
+  select(Panel, Series, col)
+
+obs_a <- obs_a |> left_join(col_a, by = c("Panel", "Series"))
+fc_a  <- fc_a  |> left_join(col_a, by = c("Panel", "Series"))
+
+end_labels <- fc_a |>
+  group_by(Panel, Series) |>
+  filter(Year == max(Year)) |>
+  ungroup()
+
+p2 <- ggplot(mapping = aes(x = Year, y = Value, colour = col, group = Series))
+if (show_pi_agg) {
+  p2 <- p2 + geom_ribbon(data = fc_a, aes(ymin = lo, ymax = hi, fill = col),
+                         colour = NA, alpha = 0.15)
+}
+p2 <- p2 +
+  # geom_vline(xintercept = last_year + 0.5, linetype = "dashed", colour = "grey60") +
+  geom_line(data = obs_a, linewidth = 0.7) +
+  geom_line(data = fc_a,  linewidth = 0.8, linetype = "dotted") +
+  ggrepel::geom_text_repel(
+    data = end_labels, aes(label = Series),
+    hjust = 0, nudge_x = 1, direction = "y",
+    xlim = c(end_year + 1, NA),
+    segment.color = NA, size = 3, min.segment.length = Inf) +
+  facet_wrap(~ Panel, nrow = 1) +                       # fixed (equal) y axis
+  scale_colour_identity() +
+  scale_fill_identity() +
+  scale_x_continuous(breaks = seq(start_year, end_year, 10),
+                     expand = expansion(mult = c(0.02, 0.45))) +
+  labs(x = "Year", y = expression(CO[2]~emissions~per~capita~(t))) +
+  theme(legend.position = "none",
+        strip.text = element_text(size = 10))
+p2
+```
+
+## Latex table of final predictions and emissions shares.
+
+```{r}
+
+library(kableExtra)   # pack_rows(), add_header_above(), kable_styling()
+
+years_tab <- c(2027, 2030)
+fmt       <- list(big.mark = ",")
+
+esc_tex <- function(x) str_replace_all(x, "([&%$#_{}])", "\\\\\\1")
+iso     <- co2 |> distinct(Country = Entity, ISO3 = Code)
+
+## ---- 1. Forecasts (total = fossil + land-use) for the chosen years ---------
+fc_tab <- fc_final |>
+  filter(.model == modelo_final) |>
+  as_tibble() |>
+  mutate(across(c(Continent, Country, Type), as.character)) |>
+  filter(Type == "<aggregated>", Year %in% years_tab) |>
+  transmute(Continent, Country, Year, Value = .mean)          # tonnes
+
+## ---- 2. Population (same grouping as the emissions) -----------------------
+## Skipped if the per capita plotting script was already run in the session
+if (!exists("pop_grouped")) {
+  pop <- read.csv("population-with-un-projections.csv") |>
+    mutate(Population = do.call(coalesce,
+                                pick(where(is.numeric) & !any_of("Year")))) |>
+    select(Entity, Year, Population)
+
+  pop_grouped <- co2 |>
+    distinct(Entity, Continent) |>
+    inner_join(pop, by = "Entity", relationship = "one-to-many") |>
+    mutate(Country = ifelse(Entity %in% outros_paises, "Others (<0.5%)", Entity)) |>
+    group_by(Continent, Country, Year) |>
+    summarise(Pop = sum(Population, na.rm = TRUE), .groups = "drop")
+}
+
+pop_all <- bind_rows(
+  pop_grouped |> select(Continent, Country, Year, Pop),
+  pop_grouped |> group_by(Continent, Year) |>
+    summarise(Pop = sum(Pop), .groups = "drop") |> mutate(Country = "<aggregated>"),
+  pop_grouped |> group_by(Year) |>
+    summarise(Pop = sum(Pop), .groups = "drop") |>
+    mutate(Continent = "<aggregated>", Country = "<aggregated>")
+)
+
+## ---- 3. Long table: countries, Others, continent totals and world ----------
+world <- fc_tab |>
+  filter(Continent == "<aggregated>", Country == "<aggregated>") |>
+  select(Year, World = Value)
+
+tab_long <- fc_tab |>
+  filter(Continent != "Antarctica") |>
+  left_join(world,   by = "Year") |>
+  left_join(pop_all, by = c("Continent", "Country", "Year")) |>
+  left_join(iso,     by = "Country") |>
+  mutate(Mt    = Value / 1e6,
+         Share = 100 * Value / World,
+         PC    = Value / Pop,                                   # t / person
+         ord   = case_when(Continent == "<aggregated>"   ~ 4,  # world
+                           Country   == "<aggregated>"   ~ 3,  # continent total
+                           Country   == "Others (<0.5%)" ~ 2,
+                           TRUE                          ~ 1),
+         Group = ifelse(Continent == "<aggregated>", "World", Continent),
+         Label = case_when(
+           ord == 4 ~ "\\textit{World total}",
+           ord == 3 ~ "\\textit{Continent total}",
+           ord == 2 ~ "\\textit{Others ($\\leq$0.5\\%)}",
+           TRUE     ~ esc_tex(Country)),
+         ISO3 = ifelse(ord == 1, ISO3, "--"))
+
+# Wide format: one row per country, one column per (variable, year)
+tab_wide <- tab_long |>
+  select(Group, ord, Label, ISO3, Year, Mt, Share, PC) |>
+  pivot_wider(names_from = Year, values_from = c(Mt, Share, PC)) |>
+  mutate(Change = 100 * (.data[[paste0("PC_", years_tab[2])]] /
+                         .data[[paste0("PC_", years_tab[1])]] - 1)) |>
+  # countries ordered by the last-year emissions; Others / totals at the end
+  arrange(Group == "World", Group, ord,
+          desc(.data[[paste0("Mt_", years_tab[2])]]))
+
+groups <- table(factor(tab_wide$Group, levels = unique(tab_wide$Group)))
+y1 <- years_tab[1]; y2 <- years_tab[2]
+
+## ---- 4. Table A: total emissions and shares -------------------------------
+tabA_tex <- tab_wide |>
+  select(Label, ISO3,
+         all_of(c(paste0("Mt_", y1), paste0("Share_", y1),
+                  paste0("Mt_", y2), paste0("Share_", y2)))) |>
+  kable(format = "latex", booktabs = TRUE, escape = FALSE, digits = 2,
+        format.args = fmt, align = "lcrrrr",
+        col.names = c("Country", "ISO3", "CO$_2$ (Mt)", "Share (\\%)",
+                      "CO$_2$ (Mt)", "Share (\\%)"),
+        caption = paste0("Reconciled forecasts (ARIMA + WLSv) of total CO$_2$ emissions ",
+                         "(fossil fuels and land-use change) in ", y1, " and ", y2,
+                         ", and share of the world total, by country and continent."),
+        label = "forecast_shares") |>
+  add_header_above(setNames(c(2, 2, 2), c(" ", y1, y2))) |>
+  kable_styling(latex_options = "scale_down", font_size = 8) |>
+  pack_rows(index = groups)
+
+## ---- 5. Table B: per capita emissions -------------------------------------
+tabB_tex <- tab_wide |>
+  select(Label, ISO3,
+         all_of(c(paste0("PC_", y1), paste0("PC_", y2))), Change) |>
+  kable(format = "latex", booktabs = TRUE, escape = FALSE, digits = 2,
+        format.args = fmt, align = "lcrrr",
+        col.names = c("Country", "ISO3", y1, y2, "Change (\\%)"),
+        caption = paste0("Reconciled forecasts (ARIMA + WLSv) of CO$_2$ emissions ",
+                         "per capita (t per person) in ", y1, " and ", y2,
+                         ", by country and continent. Population from the UN World ",
+                         "Population Prospects (medium variant)."),
+        label = "forecast_percapita") |>
+  add_header_above(setNames(c(2, 2, 1), c(" ", "CO$_2$ per capita (t)", " ")),
+                   escape = FALSE) |>
+  kable_styling(latex_options = "scale_down", font_size = 8) |>
+  pack_rows(index = groups)
+
+## ---- 6. Save -----------------------------------------------------------------
+writeLines(as.character(tabA_tex), "tab_forecast_shares.tex")
+writeLines(as.character(tabB_tex), "tab_forecast_percapita.tex")
+
+# Check: shares of each year must add up to 100 over countries + Others
+tab_long |>
+  filter(ord %in% 1:2) |>
+  group_by(Year) |>
+  summarise(total_share = sum(Share))
+```
