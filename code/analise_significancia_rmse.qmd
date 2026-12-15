@@ -1,0 +1,211 @@
+---
+title: "Significance of base and reconciliation methods (RMSE ranking)"
+author: "Robson"
+format: html
+editor: visual
+---
+
+## Overview
+
+-   **Combinations evaluated:** 4 base methods (ARIMA, ETS, NNETAR, Prophet) × 5 reconciliation methods (bu, ols, mint, wlss, wlsv) = 20 combinations. Unreconciled base forecasts are excluded, since they are not coherent.
+-   **Error measure:** RMSE of each series × combination, computed over the validation origins.
+    -   **Overall:** RMSE over all origins and all horizons.
+    -   **By horizon:** RMSE over the 12 origins of each h.
+-   **Ranking:** within each series, the 20 combinations are ranked by RMSE (1 = best). Since ranks are computed within each series, differences in scale between series (total vs. countries) do not affect the comparison.
+-   **Tests:** Friedman test (blocks = series) and Nemenyi post-hoc test (MCB plot), first overall and then for each horizon. The **top group** includes the combinations that are not significantly different from the best one (difference in mean rank ≤ Nemenyi critical distance, 5% level).
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(tsutils)   # teste de Nemenyi / gráfico MCB
+theme_set(theme_bw())
+```
+
+## Data and RMSE
+
+```{r}
+erros <- readRDS("erros_cv.rds")
+
+modelos      <- c(a = "ARIMA", e = "ETS", n = "NNETAR", p = "Prophet")
+ordem_reconc <- c("bu", "ols", "mint", "wlss", "wlsv")
+
+dados <- erros |>
+  filter(str_detect(.model, "_")) |>   # exclui as previsões base (não reconciliadas)
+  mutate(
+    reconc = str_remove(.model, "_.*$"),
+    base   = unname(modelos[str_extract(.model, "[^_]+$")]),
+    combo  = paste(base, reconc, sep = " + "),
+    serie  = paste(Continent, Country, Type, sep = " / ")
+  )
+
+# RMSE geral: por série × combinação, sobre todas as origens e horizontes
+rmse_geral <- dados |>
+  group_by(serie, nivel, combo, base, reconc) |>
+  summarise(rmse = sqrt(mean(ae^2, na.rm = TRUE)), .groups = "drop")
+
+# RMSE por horizonte: por série × combinação × h, sobre as origens
+rmse_h <- dados |>
+  group_by(h, serie, nivel, combo, base, reconc) |>
+  summarise(rmse = sqrt(mean(ae^2, na.rm = TRUE)), .groups = "drop")
+
+write.csv(rmse_geral, "rmse_geral.csv", row.names = FALSE)
+write.csv(rmse_h,     "rmse_por_h.csv", row.names = FALSE)
+
+# Matriz séries (blocos) × combinações; nemenyi() e friedman.test() ranqueiam
+# cada linha internamente (menor RMSE = rank 1)
+matriz_rmse <- function(df) {
+  df |>
+    select(serie, combo, rmse) |>
+    pivot_wider(names_from = combo, values_from = rmse) |>
+    select(-serie) |>
+    as.matrix()
+}
+```
+
+## 1. General: Friedman + Nemenyi
+
+```{r}
+#| fig-width: 8
+#| fig-height: 9
+mat_geral <- matriz_rmse(rmse_geral)
+
+friedman.test(mat_geral)
+
+res_nem <- nemenyi(mat_geral, conf.level = 0.95, plottype = "mcb")
+res_nem
+
+# pdf("nemenyi_mcb_geral.pdf", width = 8, height = 9)
+invisible(nemenyi(mat_geral, conf.level = 0.95, plottype = "mcb"))
+dev.off()
+```
+
+```{r}
+# Ranking geral das combinações (rank médio entre séries) e grupo do topo
+ranking_geral <- tibble(combo     = names(res_nem$means),
+                        mean_rank = unname(res_nem$means)) |>
+  mutate(posicao = rank(mean_rank, ties.method = "min"),
+         top     = mean_rank <= min(mean_rank) + res_nem$cd) |>
+  arrange(mean_rank)
+
+ranking_geral
+write.csv(ranking_geral, "ranking_geral.csv", row.names = FALSE)
+```
+
+## 2. By horizon: Friedman + Nemenyi
+
+```{r}
+horizontes <- sort(unique(rmse_h$h))
+
+res_h <- lapply(horizontes, function(hh) {
+  nem <- nemenyi(matriz_rmse(filter(rmse_h, h == hh)),
+                 conf.level = 0.95, plottype = "none")
+  tibble(h          = hh,
+         combo      = names(nem$means),
+         mean_rank  = unname(nem$means),
+         cd         = nem$cd,
+         friedman_p = nem$fpval) |>
+    mutate(posicao = rank(mean_rank, ties.method = "min"),
+           top     = mean_rank <= min(mean_rank) + cd)
+}) |>
+  bind_rows() |>
+  separate(combo, into = c("base", "reconc"), sep = " \\+ ", remove = FALSE)
+
+write.csv(res_h, "ranking_por_h.csv", row.names = FALSE)
+
+# Teste de Friedman e distância crítica em cada h
+res_h |> distinct(h, friedman_p, cd)
+```
+
+```{r}
+# Melhor combinação em cada h e tamanho do grupo do topo
+res_h |>
+  group_by(h) |>
+  summarise(melhor       = combo[which.min(mean_rank)],
+            rank_melhor  = min(mean_rank),
+            n_grupo_topo = sum(top),
+            grupo_topo   = paste(combo[top][order(mean_rank[top])], collapse = "; "),
+            .groups = "drop")
+```
+
+```{r}
+# Posição de cada combinação em cada h (1 = melhor) e posição geral
+res_h |>
+  select(h, combo, posicao) |>
+  pivot_wider(names_from = h, values_from = posicao, names_prefix = "h") |>
+  left_join(ranking_geral |> select(combo, geral = posicao), by = "combo") |>
+  arrange(geral)
+```
+
+## 3. Plots
+
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+# Ordem das combinações: pelo ranking geral (melhor em cima)
+ordem_combo <- rev(ranking_geral$combo)
+cores_grupo <- c("Top group" = "navy", "Worse than best" = "red")
+
+res_h <- res_h |>
+  mutate(grupo = if_else(top, "Top group", "Worse than best"))
+
+p_h <- res_h |>
+  mutate(combo = factor(combo, levels = ordem_combo)) |>
+  ggplot(aes(x = factor(h), y = combo, fill = mean_rank)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = posicao, color = grupo), size = 3.2, fontface = "bold") +
+  scale_color_manual(values = cores_grupo, name = NULL) +
+  scale_fill_gradient(low = "grey97", high = "grey60", name = "Mean rank\n(1 = best)") +
+  labs(x = "Horizon (h)", y = "Base + reconciliation method",
+       caption = "Numbers: position at each h (RMSE ranking). Navy: not significantly different from the best (Nemenyi, 5%).")
+p_h
+# ggsave("heatmap_ranking_por_h.pdf", p_h, width = 6, height = 6)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+# Evolução do rank médio ao longo de h, um painel por método base
+p_linhas <- res_h |>
+  mutate(reconc = factor(reconc, levels = ordem_reconc)) |>
+  ggplot(aes(x = h, y = mean_rank, color = reconc)) +
+  geom_line() +
+  geom_point(aes(shape = top), size = 2) +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     labels = c(`TRUE` = "Top group", `FALSE` = "Worse than best"),
+                     name = NULL) +
+  facet_wrap(~ base, nrow = 1) +
+  scale_x_continuous(breaks = horizontes) +
+  labs(x = "Horizon (h)", y = "Mean rank (1 = best)", color = "Reconciliation")
+p_linhas
+ggsave("ranks_por_h_linhas.pdf", p_linhas, width = 6, height = 4)
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 6
+# Gráfico MCB de Nemenyi, um painel por horizonte
+# Intervalo de cada combinação = rank médio ± CD/2; faixa = intervalo da melhor.
+mcb_h <- res_h |>
+  group_by(h) |>
+  mutate(best = min(mean_rank)) |>
+  ungroup() |>
+  mutate(combo = factor(combo, levels = ordem_combo))
+
+faixa <- mcb_h |> distinct(h, best, cd)
+
+p_mcb <- ggplot(mcb_h, aes(x = mean_rank, y = combo, color = grupo)) +
+  geom_rect(data = faixa,
+            aes(xmin = best - cd / 2, xmax = best + cd / 2, ymin = -Inf, ymax = Inf),
+            inherit.aes = FALSE, fill = "navy", alpha = 0.1) +
+  geom_linerange(aes(xmin = mean_rank - cd / 2, xmax = mean_rank + cd / 2)) +
+  geom_point(size = 2) +
+  scale_color_manual(values = cores_grupo, name = NULL) +
+  facet_wrap(~ h, ncol = 5, labeller = label_both) +
+  labs(x = "Mean rank (1 = best)", y = "Base + reconciliation method",
+       caption = "Intervals: mean rank ± CD/2. Shaded band: interval of the best combination (Nemenyi, 5%).") +
+  theme(legend.position = "bottom")
+p_mcb
+# ggsave("nemenyi_mcb_por_h.pdf", p_mcb, width = 6, height = 4)
+```
