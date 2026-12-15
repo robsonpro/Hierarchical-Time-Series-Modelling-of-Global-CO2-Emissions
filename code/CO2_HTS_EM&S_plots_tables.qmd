@@ -134,7 +134,7 @@ co2_hts <- co2_ts |>
   aggregate_key((Continent/Country) * Type, Value = sum(Value))
 ```
 
-Latex tables about countries.
+## Latex tables about countries.
 
 ```{r}
 library(kableExtra)   # pack_rows(), column_spec(), kable_styling()
@@ -226,7 +226,7 @@ writeLines(as.character(tab2_tex), "tab_countries_others.tex")
 cat("Considered:", nrow(considered), "| Grouped:", sum(tab2$n), "\n")
 ```
 
-Time series plots.
+## Time series plots.
 
 ```{r}
 
